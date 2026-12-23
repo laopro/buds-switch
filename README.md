@@ -24,6 +24,7 @@ Los audífonos deben estar emparejados en cada PC.
 | `buds release` | Los suelta |
 | `buds status` | Muestra audífonos, código y las otras PCs |
 | `buds update` | Actualiza |
+| `buds uninstall` | Lo quita de esta PC |
 
 También aparece como **Traer audífonos aquí** en el menú de aplicaciones. En labwc, el instalador agrega el atajo `Super+B` si está libre.
 

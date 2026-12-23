@@ -6,12 +6,13 @@
   buds status       ver audífonos, código y las otras PCs
   buds join CÓDIGO  unirse al grupo de otra PC
   buds update       actualizar a la última versión
+  buds uninstall    quitar buds de esta PC
   buds daemon       servicio que escucha a las demás PCs
 """
 import hashlib, hmac, ipaddress, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-VERSION = "0.4"
+VERSION = "0.5"
 REPO = "laopro/buds-switch"
 PORT = int(os.environ.get("BUDS_PORT", 47800))
 CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "buds-switch/config.json"
@@ -326,6 +327,25 @@ class Daemon:
             threading.Thread(target=self.serve, args=(srv.accept()[0],), daemon=True).start()
 
 
+def notify(text, replace=None):
+    """Muestra un aviso y devuelve su id, para que el siguiente lo reemplace."""
+    if not shutil.which("notify-send"):
+        return None
+    cmd = ["notify-send", "-p", "-a", "buds", "-i", "audio-headphones"] + (["-r", replace] if replace else [])
+    ok, out = run(*cmd, "Audífonos", text, timeout=3)
+    return out.strip() if ok and out.strip().isdigit() else None
+
+
+def uninstall():
+    run("systemctl", "--user", "disable", "--now", "buds-switch.service")
+    data = Path.home() / ".local"
+    for f in (Path.home() / ".config/systemd/user/buds-switch.service", CONF,
+              data / "share/applications/buds-switch.desktop", data / "bin/buds"):
+        f.unlink(missing_ok=True)
+    run("systemctl", "--user", "daemon-reload")
+    print("buds desinstalado. Si los agregaste, quedan el atajo de teclado y el puerto 47800 en ufw.")
+
+
 def update():
     import io, tarfile, tempfile, urllib.request
     url = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/main"
@@ -346,6 +366,8 @@ def main():
         print(load()["code"])
     elif cmd == "update":
         update()
+    elif cmd == "uninstall":
+        uninstall()
     elif cmd == "join" and len(sys.argv) == 3:
         cfg = load()
         cfg["code"] = sys.argv[2].strip().lower()
@@ -357,12 +379,16 @@ def main():
         try:
             s.connect(SOCK)
         except OSError:
-            sys.exit("El servicio no está corriendo: systemctl --user start buds-switch")
+            text = "El servicio no está corriendo: systemctl --user start buds-switch"
+            if cmd == "take":
+                notify(text)
+            sys.exit(text)
         s.sendall(cmd.encode())
+        note = notify("Trayendo los audífonos…") if cmd == "take" else None
         ok, text = json.loads(b"".join(iter(lambda: s.recv(4096), b"")) or '[false, "El servicio se cerró"]')
         print(text)
-        if cmd == "take" and shutil.which("notify-send"):
-            run("notify-send", "-a", "buds", "-i", "audio-headphones", "Audífonos", text)
+        if cmd == "take":
+            notify(text, note)
         sys.exit(not ok)
     else:
         print(__doc__)
