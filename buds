@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""buds: trae tus audífonos Bluetooth a esta PC, soltándolos en la otra.
+
+  buds              traer los audífonos aquí
+  buds release      soltarlos en esta PC
+  buds status       ver audífonos, código y las otras PCs
+  buds join CÓDIGO  unirse al grupo de otra PC
+  buds update       actualizar a la última versión
+  buds daemon       servicio que escucha a las demás PCs
+"""
+import hashlib, hmac, ipaddress, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+VERSION = "0.2"
+REPO = "laopro/buds-switch"
+PORT = int(os.environ.get("BUDS_PORT", 47800))
+CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "buds-switch/config.json"
+SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or str(CONF.parent), f"buds-{PORT}.sock")
+MAX_SKEW = 60      # segundos de diferencia de reloj tolerados
+GUARD = 12         # segundos evitando que los audífonos vuelvan solos aquí
+HELLO = 20         # segundos entre saludos; mantiene abierto el paso por el firewall
+AUDIO_SINK = "0000110b"
+WHY = {"code": "tiene otro código (usa: buds join CÓDIGO)", "clock": "tiene la hora distinta (revisa el reloj)"}
+
+
+def load():
+    try:
+        cfg = json.loads(CONF.read_text())
+        if len(cfg["code"]) == 24:                        # códigos largos de la 0.1
+            cfg["code"] = f"{int(hashlib.sha256(cfg['code'].encode()).hexdigest(), 16) % 10000:04}"
+            save(cfg)
+        return cfg
+    except FileNotFoundError:
+        cfg = {"id": secrets.token_hex(8), "code": f"{secrets.randbelow(10000):04}"}
+        save(cfg)
+        return cfg
+
+
+def save(cfg):
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONF.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(cfg, f, indent=2)
+    tmp.replace(CONF)
+
+
+def run(*cmd, timeout=15):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        return p.returncode == 0, p.stdout + p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
+
+# ---------- Bluetooth ----------
+def info(mac):
+    return run("bluetoothctl", "info", mac)[1]
+
+
+def connected(mac):
+    return "Connected: yes" in re.sub(r"\S+\.Connected", "", info(mac))
+
+
+def headphones():
+    """[(mac, nombre)] de los audífonos emparejados en esta PC."""
+    out = []
+    for mac, name in re.findall(r"Device (\S+) (.+)", run("bluetoothctl", "devices", "Paired")[1]):
+        if AUDIO_SINK in info(mac):
+            out.append((mac, name))
+    return out
+
+
+def disconnect(mac):
+    run("bluetoothctl", "disconnect", mac)
+    return not connected(mac)
+
+
+def connect(mac):
+    if "Powered: yes" not in run("bluetoothctl", "show")[1]:
+        run("rfkill", "unblock", "bluetooth")
+        run("bluetoothctl", "power", "on")
+        time.sleep(1)
+    for _ in range(3):
+        run("bluetoothctl", "connect", mac, timeout=20)
+        if connected(mac):
+            return True
+        time.sleep(1)
+    return False
+
+
+def route_audio(mac):
+    """Pone los audífonos como salida predeterminada."""
+    if not shutil.which("pactl"):
+        return
+    for _ in range(12):
+        for line in run("pactl", "list", "sinks", "short")[1].splitlines():
+            if mac.replace(":", "_") in line.replace(":", "_"):
+                run("pactl", "set-default-sink", line.split("\t")[1])
+                return
+        time.sleep(0.5)
+
+
+# ---------- Red ----------
+def pack(code, msg):
+    body = json.dumps({**msg, "ts": time.time()}).encode()
+    return hmac.new(code.encode(), body, hashlib.sha256).hexdigest().encode() + b"\n" + body
+
+
+def unpack(code, data):
+    """Devuelve (mensaje, None) o (None, motivo del rechazo)."""
+    sig, _, body = data.partition(b"\n")
+    msg = json.loads(body)
+    good = hmac.new(code.encode(), body, hashlib.sha256).hexdigest().encode()
+    if not hmac.compare_digest(sig, good):
+        return None, "code"
+    return (None, "clock") if abs(time.time() - msg["ts"]) > MAX_SKEW else (msg, None)
+
+
+def targets():
+    if os.environ.get("BUDS_PEERS"):                      # para pruebas: ip:puerto,ip:puerto
+        return [(h, int(p)) for h, p in (x.split(":") for x in os.environ["BUDS_PEERS"].split(","))]
+    found = set(re.findall(r"\bbrd (\S+)", run("ip", "-4", "addr", "show", "up")[1]))
+    return [(ip, PORT) for ip in found or {"255.255.255.255"}]
+
+
+def neighbors():
+    """Todas las direcciones de las redes locales pequeñas, por si el broadcast no llega."""
+    if os.environ.get("BUDS_PEERS"):
+        return targets()
+    out = []
+    for cidr in re.findall(r"inet (\S+) brd", run("ip", "-4", "addr", "show", "up")[1]):
+        net = ipaddress.ip_interface(cidr)
+        if net.network.prefixlen >= 24:
+            out += [(str(h), PORT) for h in net.network.hosts() if h != net.ip]
+    return out
+
+
+class Daemon:
+    def __init__(self):
+        self.cfg = load()
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.udp.bind(("", PORT))
+        self.cv = threading.Condition()
+        self.replies = {}      # id de PC -> (nombre, estado), del pedido actual
+        self.req = None
+        self.peers = {}        # id de PC -> (nombre, dirección, hora)
+        self.problems = {}     # ip -> (motivo, hora)
+        self.seen = {}         # pedido -> [estado, hora]
+        self.guard = 0         # cambia para cancelar la guardia
+        self.taking = threading.Lock()
+
+    def send(self, addr, msg):
+        try:
+            self.udp.sendto(pack(self.cfg["code"], {**msg, "id": self.cfg["id"], "name": socket.gethostname()}), addr)
+        except OSError as e:
+            print(f"no pude enviar a {addr[0]}: {e}", file=sys.stderr, flush=True)
+
+    def live(self):
+        return [p for p in list(self.peers.values()) if time.time() - p[2] < 3.5 * HELLO]
+
+    def search(self):
+        """Saluda a toda la red; las PCs del grupo contestan."""
+        for addr in neighbors():
+            self.send(addr, {"t": "hello"})
+
+    def greet(self):
+        last = 0
+        while True:
+            if not self.live() and time.time() - last > 300:
+                last = time.time()
+                self.search()
+            for addr in set(targets()) | {p[1] for p in self.live()}:
+                self.send(addr, {"t": "hello"})
+            time.sleep(HELLO)
+
+    def problem(self, addr, why):
+        if self.problems.get(addr[0], ("",))[0] != why:
+            print(f"{addr[0]} {WHY[why]}", flush=True)
+        self.problems[addr[0]] = (why, time.time())
+
+    def listen(self):
+        while True:
+            try:
+                data, addr = self.udp.recvfrom(4096)
+                if data in (b"!code", b"!clock"):         # la otra PC rechazó lo nuestro
+                    self.problem(addr, data[1:].decode())
+                    continue
+                if json.loads(data.partition(b"\n")[2])["id"] == self.cfg["id"]:
+                    continue
+                msg, why = unpack(self.cfg["code"], data)
+                if why:
+                    self.problem(addr, why)
+                    self.udp.sendto(b"!" + why.encode(), addr)
+                    continue
+                self.problems.pop(addr[0], None)
+                if msg["id"] not in self.peers:
+                    print(f"encontré a {msg['name']} ({addr[0]})", flush=True)
+                self.peers[msg["id"]] = (msg["name"], addr, time.time())
+                if msg["t"] == "hello":
+                    self.send(addr, {"t": "hi"})
+                elif msg["t"] == "ack":
+                    with self.cv:
+                        if msg["req"] == self.req:
+                            self.replies[msg["id"]] = (msg["name"], msg["state"])
+                            self.cv.notify_all()
+                elif msg["t"] == "release" and re.fullmatch(r"[0-9A-Fa-f:]{17}", msg["mac"]):
+                    self.on_release(msg, addr)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    def on_release(self, msg, addr):
+        now = time.time()
+        self.seen = {k: v for k, v in self.seen.items() if now - v[1] < 3 * MAX_SKEW}
+        entry = self.seen.get(msg["req"])
+        if entry:                                         # repetición: solo repetir la respuesta
+            self.send(addr, {"t": "ack", "req": msg["req"], "state": entry[0]})
+            return
+        entry = self.seen[msg["req"]] = ["working", now]
+        threading.Thread(target=self.do_release, args=(msg, addr, entry), daemon=True).start()
+
+    def do_release(self, msg, addr, entry):
+        self.send(addr, {"t": "ack", "req": msg["req"], "state": "working"})
+        self.guard = turn = self.guard + 1
+        if not connected(msg["mac"]):
+            entry[0] = "free"
+        else:
+            entry[0] = "released" if disconnect(msg["mac"]) else "failed"
+            print(f"audífonos pedidos por {msg['name']}: {entry[0]}", flush=True)
+        self.send(addr, {"t": "ack", "req": msg["req"], "state": entry[0]})
+        end = time.time() + GUARD
+        while entry[0] == "released" and time.time() < end and self.guard == turn:
+            time.sleep(1)
+            if self.guard == turn and connected(msg["mac"]):
+                disconnect(msg["mac"])
+
+    def ask_release(self, mac):
+        """Pide a las demás PCs que suelten. Devuelve {id: (nombre, estado)}."""
+        with self.cv:
+            self.req, self.replies = secrets.token_hex(8), {}
+        if not self.live():
+            self.search()
+        start = time.time()
+        while time.time() - start < 10:
+            for addr in set(targets()) | {p[1] for p in self.live()}:
+                self.send(addr, {"t": "release", "req": self.req, "mac": mac})
+            with self.cv:
+                self.cv.wait(0.4)
+                states = [s for _, s in self.replies.values()]
+            if "working" in states:
+                continue
+            if "released" in states or "failed" in states or time.time() - start > 3:
+                break
+        return dict(self.replies)
+
+    def take(self):
+        if not self.taking.acquire(blocking=False):
+            return False, "Ya los estoy trayendo"
+        try:
+            self.guard += 1
+            found = headphones()
+            if self.cfg.get("mac"):
+                found = [h for h in found if h[0] == self.cfg["mac"]]
+            if not found:
+                return False, "No hay audífonos emparejados en esta PC"
+            if len(found) > 1:
+                return False, 'Hay varios; pon "mac" en config.json: ' + ", ".join(f"{n} {m}" for m, n in found)
+            mac, name = found[0]
+            if not connected(mac):
+                replies = self.ask_release(mac)
+                bad = [n for n, s in replies.values() if s in ("failed", "working")]
+                if bad:
+                    return False, f"{bad[0]} no pudo soltar {name}"
+                if not connect(mac):
+                    who = ("Las otras PCs no los tienen: ¿los tiene un celular, o están en el estuche?" if replies
+                           else self.others())
+                    return False, f"No pude conectar {name}.\n{who}"
+            route_audio(mac)
+            return True, f"{name} conectados aquí"
+        finally:
+            self.taking.release()
+
+    def others(self):
+        lines = [f"Conectada con {n} ({a[0]})" for n, a, _ in self.live()]
+        lines += [f"La PC {ip} {WHY[w]}" for ip, (w, t) in list(self.problems.items()) if time.time() - t < 3.5 * HELLO]
+        return "\n".join(lines) or "No encuentro otra PC: ¿está encendida, en la misma red y con buds actualizado?"
+
+    def command(self, cmd):
+        if cmd == "take":
+            return self.take()
+        found = headphones()
+        if cmd == "release":
+            self.guard += 1
+            return all([disconnect(m) for m, _ in found if connected(m)]), "Audífonos sueltos"
+        if not self.live():
+            self.search()
+            time.sleep(1.5)
+        text = "\n".join(f"{n}: {'conectados aquí' if connected(m) else 'no están aquí'}" for m, n in found) or "Sin audífonos emparejados"
+        return True, f"{text}\nCódigo: {self.cfg['code']}   (buds {VERSION})\n{self.others()}"
+
+    def serve(self, conn):
+        with conn:
+            try:
+                ok, text = self.command(conn.recv(64).decode())
+            except Exception as e:
+                ok, text = False, f"Error: {e}"
+            try:
+                conn.sendall(json.dumps([ok, text]).encode())
+            except OSError:
+                pass
+
+    def main(self):
+        threading.Thread(target=self.listen, daemon=True).start()
+        threading.Thread(target=self.greet, daemon=True).start()
+        Path(SOCK).unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(SOCK)
+        os.chmod(SOCK, 0o600)
+        srv.listen()
+        print(f"escuchando en UDP {PORT}", flush=True)
+        while True:
+            threading.Thread(target=self.serve, args=(srv.accept()[0],), daemon=True).start()
+
+
+def update():
+    import io, tarfile, tempfile, urllib.request
+    url = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/main"
+    try:
+        data = urllib.request.urlopen(url, timeout=20).read()
+    except OSError as e:
+        sys.exit(f"No pude descargar la actualización: {e}")
+    with tempfile.TemporaryDirectory() as d:
+        tarfile.open(fileobj=io.BytesIO(data)).extractall(d, filter="data")
+        sys.exit(subprocess.call(["sh", str(next(Path(d).glob("*/install.sh")))]))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "take"
+    if cmd == "daemon":
+        Daemon().main()
+    elif cmd == "code":
+        print(load()["code"])
+    elif cmd == "update":
+        update()
+    elif cmd == "join" and len(sys.argv) == 3:
+        cfg = load()
+        cfg["code"] = sys.argv[2].strip().lower()
+        save(cfg)
+        ok, out = run("systemctl", "--user", "try-restart", "buds-switch.service")
+        print("Listo." if ok else f"Guardado, pero reinicia el servicio a mano: {out}")
+    elif cmd in ("take", "release", "status"):
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(SOCK)
+        except OSError:
+            sys.exit("El servicio no está corriendo: systemctl --user start buds-switch")
+        s.sendall(cmd.encode())
+        ok, text = json.loads(b"".join(iter(lambda: s.recv(4096), b"")) or '[false, "El servicio se cerró"]')
+        print(text)
+        if cmd == "take" and shutil.which("notify-send"):
+            run("notify-send", "-a", "buds", "-i", "audio-headphones", "Audífonos", text)
+        sys.exit(not ok)
+    else:
+        print(__doc__)
+        sys.exit(cmd not in ("help", "-h", "--help"))
+
+
+main()
