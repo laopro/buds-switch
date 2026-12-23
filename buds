@@ -11,7 +11,7 @@
 import hashlib, hmac, ipaddress, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-VERSION = "0.3"
+VERSION = "0.4"
 REPO = "laopro/buds-switch"
 PORT = int(os.environ.get("BUDS_PORT", 47800))
 CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "buds-switch/config.json"

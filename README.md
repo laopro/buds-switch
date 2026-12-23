@@ -25,6 +25,6 @@ Los audífonos deben estar emparejados en cada PC.
 | `buds status` | Muestra audífonos, código y las otras PCs |
 | `buds update` | Actualiza |
 
-También aparece como **Traer audífonos aquí** en el menú de aplicaciones.
+También aparece como **Traer audífonos aquí** en el menú de aplicaciones. En labwc, el instalador agrega el atajo `Super+B` si está libre.
 
 Requiere Python 3.12+, BlueZ (`bluetoothctl`), `iproute2` y systemd. Usa el puerto UDP 47800 en la red local. El código corto evita confusiones, no ataques: alguien en tu red podría adivinarlo y hacer que sueltes los audífonos.

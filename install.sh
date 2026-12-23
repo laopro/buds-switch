@@ -47,6 +47,19 @@ if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf && ! grep -qs "dport $PORT " /etc/u
   fi
 fi
 
+# En labwc, atajo Super+B si esa tecla está libre
+rc="${XDG_CONFIG_HOME:-$HOME/.config}/labwc/rc.xml"
+if [ -f "$rc" ] && grep -q '^ *</keyboard>' "$rc" && ! grep -qiE 'key="(W|Super)-b"|/bin/buds"' "$rc"; then
+  cp "$rc" "$rc.bak-buds"
+  sed -i --follow-symlinks "0,/^ *<\/keyboard>/s||    <keybind key=\"W-b\"><action name=\"Execute\" command=\"$HOME/.local/bin/buds\"/></keybind>\n&|" "$rc"
+  if python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$rc" 2>/dev/null; then
+    pkill -HUP -x labwc || true
+    echo "Atajo: Super+B trae los audífonos aquí."
+  else
+    cat "$rc.bak-buds" > "$rc"
+  fi
+fi
+
 systemctl --user daemon-reload
 systemctl --user enable buds-switch.service
 systemctl --user restart buds-switch.service
