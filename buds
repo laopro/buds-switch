@@ -11,7 +11,7 @@
 import hashlib, hmac, ipaddress, json, os, re, secrets, shutil, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-VERSION = "0.2"
+VERSION = "0.3"
 REPO = "laopro/buds-switch"
 PORT = int(os.environ.get("BUDS_PORT", 47800))
 CONF = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "buds-switch/config.json"
@@ -84,21 +84,25 @@ def connect(mac):
     for _ in range(3):
         run("bluetoothctl", "connect", mac, timeout=20)
         if connected(mac):
-            return True
+            if route_audio(mac):
+                return True
+            disconnect(mac)                               # conectó sin canal de música: de nuevo
+            time.sleep(3)
         time.sleep(1)
     return False
 
 
 def route_audio(mac):
-    """Pone los audífonos como salida predeterminada."""
+    """Pone los audífonos como salida predeterminada. False si no hay canal de música."""
     if not shutil.which("pactl"):
-        return
+        return True
     for _ in range(12):
         for line in run("pactl", "list", "sinks", "short")[1].splitlines():
             if mac.replace(":", "_") in line.replace(":", "_"):
                 run("pactl", "set-default-sink", line.split("\t")[1])
-                return
+                return True
         time.sleep(0.5)
+    return False
 
 
 # ---------- Red ----------
@@ -267,7 +271,7 @@ class Daemon:
             if len(found) > 1:
                 return False, 'Hay varios; pon "mac" en config.json: ' + ", ".join(f"{n} {m}" for m, n in found)
             mac, name = found[0]
-            if not connected(mac):
+            if not (connected(mac) and route_audio(mac)):
                 replies = self.ask_release(mac)
                 bad = [n for n, s in replies.values() if s in ("failed", "working")]
                 if bad:
@@ -276,7 +280,6 @@ class Daemon:
                     who = ("Las otras PCs no los tienen: ¿los tiene un celular, o están en el estuche?" if replies
                            else self.others())
                     return False, f"No pude conectar {name}.\n{who}"
-            route_audio(mac)
             return True, f"{name} conectados aquí"
         finally:
             self.taking.release()
